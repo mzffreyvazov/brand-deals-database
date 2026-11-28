@@ -53,6 +53,21 @@ SPONSOR_DOMAINS = [
     "squarespace.com/",
     "shopify.com/",
     "rayconglobal.com/",
+    # Games, Hobbies & Media
+    "chess.com/",
+    "displate.com/",
+    "kiwico.com/",
+    "nebula.tv/",
+    "curiositystream.com/",
+    "crunchyroll.com/",
+    # Food & Nutrition
+    "drinkag1.com/",
+    "seed.com/",
+    # Finance, Travel & Languages
+    "rocketmoney.com/",
+    "airalo.com/",
+    "holafly.com/",
+    "italki.com/",
 ]
 
 KNOWN_DOMAIN_SET = {d.rstrip("/").lower() for d in SPONSOR_DOMAINS}
