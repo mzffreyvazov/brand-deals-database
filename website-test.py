@@ -363,7 +363,7 @@ def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
   <div class="wrap">
     <header>
       <h1>Creator Deals Index</h1>
-      <p class="subtitle">barebone lookup for active youtube creator promo links &amp; discounts</p>
+      <p class="subtitle">lookup for active youtube creator promo links &amp; discounts</p>
     </header>
 
     <div class="search-row">
