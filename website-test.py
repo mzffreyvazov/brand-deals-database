@@ -1,14 +1,20 @@
 import html
-import json
-from pathlib import Path
+import os
 import uvicorn
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
 
-BASE_DIR = Path(__file__).resolve().parent
-CHANNELS_FILE = BASE_DIR / "discovered_sponsor_channels.json"
+from db import ensure_db_seeded, get_top_brands, query_deals, save_feedback
 
 app = FastAPI()
+ensure_db_seeded()
+
+
+class FeedbackPayload(BaseModel):
+    kind: str = "brand_request"
+    target: str
+    note: str = ""
 
 
 def format_subscribers(n: int) -> str:
@@ -19,75 +25,27 @@ def format_subscribers(n: int) -> str:
     return str(n)
 
 
-def load_deals_from_json() -> list[dict]:
-    if not CHANNELS_FILE.exists():
-        print(f"[!] File not found: {CHANNELS_FILE}")
-        return []
-
-    with open(CHANNELS_FILE, "r", encoding="utf-8") as f:
-        channels = json.load(f)
-
-    deals = []
-    seen_videos = set()
-
-    for ch in channels:
-        channel_title = ch.get("title", "Unknown Creator")
-        subscribers = ch.get("subscribers", 0)
-
-        for item in ch.get("sample_sponsorships", []):
-            video_url = item.get("video_url", "")
-            brand = item.get("brand_stem", "").rstrip("/")
-            if not video_url or (brand, video_url) in seen_videos:
-                continue
-
-            seen_videos.add((brand, video_url))
-            deals.append({
-                "brand": brand,
-                "video_url": video_url,
-                "video_title": item.get("video_title", ""),
-                "published_at": item.get("published_at", "")[:10],
-                "channel_title": channel_title,
-                "subscribers": subscribers,
-                "subs_label": format_subscribers(subscribers),
-                "discount": item.get("discount", ""),
-                "promo_code": item.get("promo_code", ""),
-                "sponsor_url": item.get("sponsor_url", ""),
-                "offer_snippet": item.get("offer_snippet", ""),
-            })
-
-    deals.sort(key=lambda x: (x["published_at"], x["subscribers"]), reverse=True)
-    print(f"[*] Loaded {len(deals)} deals directly from {CHANNELS_FILE.name}")
-    return deals
-
-
-DEALS = load_deals_from_json()
-
-
-def filter_deals(q: str, only_discounted: bool = False) -> list[dict]:
-    term = q.strip().lower()
-    results = DEALS
-    if only_discounted:
-        results = [d for d in results if d["discount"] or d["promo_code"]]
-    if not term:
-        return results
-    return [
-        d for d in results
-        if term in d["brand"].lower()
-        or term in d["channel_title"].lower()
-        or term in d["video_title"].lower()
-        or term in d["discount"].lower()
-        or term in d["promo_code"].lower()
-        or term in d["offer_snippet"].lower()
-    ]
-
-
 @app.get("/api/search")
 def search_deals(q: str = Query(default=""), discounted: bool = Query(default=False)):
-    matches = filter_deals(q, only_discounted=discounted)
-    return {"deals": matches[:60], "total": len(matches)}
+    matches, total = query_deals(q, only_discounted=discounted, limit=60)
+    for d in matches:
+        d["subs_label"] = format_subscribers(d["subscribers"])
+    return {"deals": matches, "total": total}
+
+
+@app.post("/api/feedback")
+def submit_feedback(payload: FeedbackPayload):
+    target = payload.target.strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="Please enter a brand, creator, or deal link.")
+    allowed_kinds = {"brand_request", "broken_deal", "other"}
+    kind = payload.kind if payload.kind in allowed_kinds else "other"
+    feedback_id = save_feedback(kind=kind, target=target, note=payload.note)
+    return {"ok": True, "id": feedback_id}
 
 
 def render_deal_row(d: dict) -> str:
+    subs_label = format_subscribers(d["subscribers"])
     discount_badge = (
         f'<span class="tag tag-deal">{html.escape(d["discount"])}</span>'
         if d["discount"]
@@ -120,29 +78,29 @@ def render_deal_row(d: dict) -> str:
         f'</div>'
         f'<div class="title">{html.escape(d["video_title"])}</div>'
         f'{snippet_html}'
-        f'<div class="meta">creator: {html.escape(d["channel_title"])} ({html.escape(d["subs_label"])} subs) | {html.escape(d["published_at"])}</div>'
+        f'<div class="meta">creator: {html.escape(d["channel_title"])} ({html.escape(subs_label)} subs) | {html.escape(d["published_at"])}</div>'
         f'</li>'
     )
 
 
 @app.get("/", response_class=HTMLResponse)
 def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
-    matches = filter_deals(q, only_discounted=discounted)
-    initial_rows = [render_deal_row(d) for d in matches[:60]]
+    matches, total = query_deals(q, only_discounted=discounted, limit=60)
+    initial_rows = [render_deal_row(d) for d in matches]
 
     status_text = (
-        f'{len(matches)} match(es) for "{html.escape(q)}"'
+        f'{total} match(es) for "{html.escape(q)}"'
         if q.strip()
-        else f"showing {min(60, len(matches))} of {len(matches)} indexed deals"
+        else f"showing {len(matches)} of {total} indexed deals"
     )
     checked_attr = "checked" if discounted else ""
 
-    quick_brands = [
-        "nordvpn", "surfshark", "incogni", "saily",
-        "ground.news", "hostinger", "squarespace", "brilliant",
+    quick_brands = get_top_brands(limit=8) or [
+        "nordvpn.com", "surfshark.com", "incogni.com", "saily.com",
+        "ground.news", "hostinger.com", "squarespace.com", "brilliant.org",
     ]
     quick_links = " ".join(
-        f'<button type="button" class="quick-btn" data-q="{b}">{b}</button>'
+        f'<button type="button" class="quick-btn" data-q="{html.escape(b)}">{html.escape(b)}</button>'
         for b in quick_brands
     )
 
@@ -189,8 +147,7 @@ def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
       gap: 6px;
       margin-bottom: 8px;
     }}
-    input[type="text"] {{
-      flex: 1;
+    input[type="text"], select {{
       border: 1px solid #111111;
       background: #ffffff;
       color: #111111;
@@ -199,7 +156,10 @@ def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
       padding: 7px 9px;
       outline: none;
     }}
-    input[type="text"]:focus {{
+    input[type="text"] {{
+      flex: 1;
+    }}
+    input[type="text"]:focus, select:focus {{
       background: #fffff8;
       outline: 1px solid #111111;
     }}
@@ -351,6 +311,36 @@ def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
       padding: 18px 0;
       color: #555555;
     }}
+    footer {{
+      margin-top: 24px;
+      padding-top: 12px;
+      border-top: 1px solid #111111;
+      font-size: 12px;
+    }}
+    summary {{
+      cursor: pointer;
+      font-weight: 700;
+      color: #111111;
+    }}
+    .feedback-form {{
+      margin-top: 10px;
+      padding: 10px;
+      border: 1px solid #111111;
+      background: #efefe6;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }}
+    .feedback-row {{
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }}
+    .feedback-msg {{
+      font-size: 12px;
+      color: #333333;
+      min-height: 16px;
+    }}
     @media (max-width: 600px) {{
       .actions {{
         margin-left: 0;
@@ -385,6 +375,27 @@ def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
 
     <div class="status" id="status">{status_text}</div>
     <ol class="deal-list" id="results">{"".join(initial_rows)}</ol>
+
+    <footer>
+      <details>
+        <summary>[+ suggest a brand or report an expired deal]</summary>
+        <form class="feedback-form" id="feedbackForm">
+          <div class="feedback-row">
+            <select id="fbKind" aria-label="Feedback type">
+              <option value="brand_request">suggest brand / creator</option>
+              <option value="broken_deal">report expired / broken deal</option>
+              <option value="other">other feedback</option>
+            </select>
+            <input type="text" id="fbTarget" placeholder="brand domain or video url (e.g. expressvpn.com)" required />
+          </div>
+          <div class="feedback-row">
+            <input type="text" id="fbNote" placeholder="optional note (e.g. promo code or details)" />
+            <button type="submit" class="btn">Submit</button>
+          </div>
+          <div class="feedback-msg" id="fbMsg"></div>
+        </form>
+      </details>
+    </footer>
   </div>
 
   <script>
@@ -393,6 +404,11 @@ def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
     const discountedEl = document.getElementById("discountedOnly");
     const statusEl = document.getElementById("status");
     const resultsEl = document.getElementById("results");
+    const fbForm = document.getElementById("feedbackForm");
+    const fbKind = document.getElementById("fbKind");
+    const fbTarget = document.getElementById("fbTarget");
+    const fbNote = document.getElementById("fbNote");
+    const fbMsg = document.getElementById("fbMsg");
     let activeController = null;
     let debounceTimer = null;
 
@@ -539,6 +555,32 @@ def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
         setTimeout(function() {{ codeBtn.textContent = orig; }}, 1200);
       }});
     }});
+
+    fbForm.addEventListener("submit", async function(e) {{
+      e.preventDefault();
+      fbMsg.textContent = "saving...";
+      try {{
+        const res = await fetch("/api/feedback", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{
+            kind: fbKind.value,
+            target: fbTarget.value,
+            note: fbNote.value,
+          }}),
+        }});
+        const data = await res.json();
+        if (!res.ok) {{
+          fbMsg.textContent = "error: " + (data.detail || "could not save");
+          return;
+        }}
+        fbMsg.textContent = "saved (#" + data.id + "). thank you!";
+        fbTarget.value = "";
+        fbNote.value = "";
+      }} catch (err) {{
+        fbMsg.textContent = "error saving feedback.";
+      }}
+    }});
   </script>
 </body>
 </html>
@@ -546,4 +588,7 @@ def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
 
 
 if __name__ == "__main__":
-    uvicorn.run("website-test:app", host="127.0.0.1", port=8000, reload=True)
+    host = os.getenv("HOST", "127.0.0.1")
+    port = int(os.getenv("PORT", "8000"))
+    reload_enabled = os.getenv("DEV_RELOAD", "0") == "1"
+    uvicorn.run("website-test:app", host=host, port=port, reload=reload_enabled)

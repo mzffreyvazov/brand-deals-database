@@ -1,5 +1,6 @@
 import re
 from typing import Optional
+from urllib.parse import urlparse
 
 URL_RE = re.compile(r"https?://[^\s<>\"')\]}]+", re.IGNORECASE)
 
@@ -11,16 +12,33 @@ STOP_CODES = {
     "DISCOUNT", "PROMO", "COUPON", "CLICK", "BELOW", "DESCRIPTION",
 }
 
+NON_SPONSOR_DOMAINS = {
+    "youtube.com", "youtu.be", "twitter.com", "x.com", "instagram.com",
+    "tiktok.com", "facebook.com", "fb.com", "twitch.tv", "discord.gg",
+    "discord.com", "patreon.com", "ko-fi.com", "buymeacoffee.com",
+    "linkedin.com", "reddit.com", "github.com", "spotify.com",
+    "music.apple.com", "podcasts.apple.com", "open.spotify.com",
+    "amzn.to", "amazon.com", "bit.ly", "linktr.ee", "beacons.ai",
+    "t.me", "wa.me", "en.wikipedia.org", "wikipedia.org",
+}
+
+SPONSOR_SIGNAL_RE = re.compile(
+    r"(?:sponsor(?:ed)?|promo\s*code|coupon|discount|%\s*off|months?\s+(?:free|extra)|"
+    r"extra\s+months?|free\s+trial|rabatt|descuento|réduction|use\s+code|with\s+code|"
+    r"special\s+offer|exclusive\s+(?:deal|offer))",
+    re.IGNORECASE,
+)
+
 PROMO_CODE_RE = re.compile(
     r"(?:promo\s*code|coupon\s*code|discount\s*code|offer\s*code|referral\s*code|"
     r"use\s+code|with\s+code|enter\s+code|code)\s*[:=\-]?\s*[\"'\[\(]?([A-Za-z0-9][A-Za-z0-9_-]{2,24})[\"'\)\]]?",
     re.IGNORECASE,
 )
 
-# Patterns ordered by specificity for discount offers
 PERCENT_PLUS_MONTHS_RE = re.compile(
     r"(?:up\s+to\s+)?\d{1,2}%\s*(?:off|discount|rabatt|descuento|réduction|sconto|korting)"
-    r"(?:\s*(?:\+|plus|and|&)\s*\d+\s*(?:extra|additional|bonus|free)?\s*(?:months?|mos?|weeks?|days?)(?:\s*(?:free|extra))?)?",
+    r"(?:\s*(?:\+|plus|and|&)\s*\d+\s*(?:extra|additional|bonus|free)?\s*(?:months?|mos?|weeks?|days?)"
+    r"(?:\s*(?:free|extra|additional|bonus))?)?",
     re.IGNORECASE,
 )
 
@@ -37,14 +55,14 @@ SAVE_PERCENT_RE = re.compile(
 
 EXTRA_TIME_RE = re.compile(
     r"\b\d+\s*(?:extra|additional|bonus)\s*(?:months?|mos?|weeks?|days?)(?:\s*(?:free|for\s+free))?"
-    r"|\b\d+\s*(?:months?|mos?|weeks?|days?)\s*(?:free|for\s+free|gratis|kostenlos|gratuits?|offerts?)"
+    r"|\b\d+\s*(?:months?|mos?|weeks?|days?)\s*(?:free|for\s+free|extra|additional|bonus|gratis|kostenlos|gratuits?|offerts?)"
     r"|\b\d+\s*(?:Gratismonate|monate\s+(?:gratis|kostenlos)|meses\s+gratis|mois\s+(?:gratuits?|offerts?))",
     re.IGNORECASE,
 )
 
 CURRENCY_OFF_RE = re.compile(
     r"(?:up\s+to\s+|get\s+|save\s+)?[$€£]\s*\d+(?:[.,]\d+)?\s*(?:off|credit|bonus|back|discount)\b"
-    r"|\b[$€£]\s*1\s*/\s*month(?:\s+for\s+\d+\s+months?)?",
+    r"|[$€£]\s*1\s*/\s*month(?:\s+for\s+\d+\s+months?)?",
     re.IGNORECASE,
 )
 
@@ -72,6 +90,36 @@ def _normalize_whitespace(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def normalize_domain(url: str) -> str:
+    host = urlparse(url).netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def _collect_line_block(lines: list[str], anchor: int, max_before: int = 2, max_after: int = 3) -> str:
+    start = anchor
+    while start > 0 and anchor - start < max_before and lines[start - 1].strip():
+        start -= 1
+
+    end = anchor
+    while end + 1 < len(lines) and end - anchor < max_after and lines[end + 1].strip():
+        end += 1
+
+    block_lines = [line.strip() for line in lines[start : end + 1] if line.strip()]
+    block = " ".join(block_lines)
+
+    # If the anchor line is just a bare URL, check up to 2 lines above across a blank line
+    if len(block_lines) == 1 and URL_RE.fullmatch(block_lines[0]) and start > 0:
+        prev = start - 1
+        while prev >= 0 and not lines[prev].strip() and start - prev <= 2:
+            prev -= 1
+        if prev >= 0 and lines[prev].strip():
+            block = lines[prev].strip() + " " + block
+
+    return block
+
+
 def _find_sponsor_block(description: str, brand_stem: str) -> str:
     """Return the local paragraph/lines around the brand mention in a description."""
     if not description:
@@ -81,42 +129,21 @@ def _find_sponsor_block(description: str, brand_stem: str) -> str:
     brand_name = domain.split(".")[0]
     lines = description.splitlines()
 
-    matched_indices = []
+    # First pass: strict match on full domain (prevents "ground" matching "cremation ground")
     for idx, line in enumerate(lines):
-        low = line.lower()
-        if domain in low or (len(brand_name) >= 4 and brand_name in low):
-            matched_indices.append(idx)
+        if domain in line.lower():
+            return _collect_line_block(lines, idx)
 
-    if not matched_indices:
-        return ""
+    # Second pass: brand name only if accompanied by sponsor/discount/URL signal
+    if len(brand_name) >= 4:
+        brand_word_re = re.compile(r"\b" + re.escape(brand_name) + r"\b", re.IGNORECASE)
+        for idx, line in enumerate(lines):
+            if brand_word_re.search(line):
+                candidate = _collect_line_block(lines, idx)
+                if SPONSOR_SIGNAL_RE.search(candidate) or URL_RE.search(candidate):
+                    return candidate
 
-    # Prefer a line that actually contains the full domain or URL
-    anchor = matched_indices[0]
-    for idx in matched_indices:
-        if domain in lines[idx].lower():
-            anchor = idx
-            break
-
-    # Collect contiguous block around anchor (up to 2 lines before, 2 lines after, stopping at blank lines)
-    start = anchor
-    while start > 0 and anchor - start < 2 and lines[start - 1].strip():
-        start -= 1
-
-    end = anchor
-    while end + 1 < len(lines) and end - anchor < 2 and lines[end + 1].strip():
-        end += 1
-
-    # If the anchor line itself only had the URL, check one line above even across a blank line
-    block_lines = [l.strip() for l in lines[start : end + 1] if l.strip()]
-    block = " ".join(block_lines)
-    if len(block_lines) == 1 and URL_RE.fullmatch(block_lines[0]) and start > 0:
-        prev = start - 1
-        while prev >= 0 and not lines[prev].strip() and start - prev <= 2:
-            prev -= 1
-        if prev >= 0 and lines[prev].strip():
-            block = lines[prev].strip() + " " + block
-
-    return block
+    return ""
 
 
 def _extract_sponsor_url(block: str, brand_stem: str) -> str:
@@ -142,11 +169,8 @@ def _extract_sponsor_url(block: str, brand_stem: str) -> str:
 def _extract_promo_code(block: str) -> str:
     for m in PROMO_CODE_RE.finditer(block):
         candidate = m.group(1).strip()
-        if candidate.upper() in STOP_CODES:
+        if candidate.upper() in STOP_CODES or len(candidate) < 3:
             continue
-        if len(candidate) < 3:
-            continue
-        # Avoid matching ordinary lowercase English words unless explicitly uppercase/mixed with digits
         if candidate.islower() and len(candidate) < 5:
             continue
         return candidate
@@ -154,8 +178,6 @@ def _extract_promo_code(block: str) -> str:
 
 
 def _extract_discount_phrases(block: str) -> str:
-    # Strip URLs first so path slugs like /4monthsfree or tracking params don't pollute regexes,
-    # unless nothing else matches.
     text_no_urls = URL_RE.sub(" ", block)
     found: list[str] = []
 
@@ -164,10 +186,11 @@ def _extract_discount_phrases(block: str) -> str:
         if not cleaned:
             return
         low = cleaned.lower()
-        for existing in found:
-            if low in existing.lower() or existing.lower() in low:
-                if len(cleaned) > len(existing):
-                    found[found.index(existing)] = cleaned
+        for idx, existing in enumerate(found):
+            if low in existing.lower():
+                return
+            if existing.lower() in low:
+                found[idx] = cleaned
                 return
         found.append(cleaned)
 
@@ -185,9 +208,15 @@ def _extract_discount_phrases(block: str) -> str:
 
     if not found:
         return ""
-
-    # Keep at most 2 concise clauses joined cleanly
     return " + ".join(found[:2])
+
+
+def _clean_snippet(block: str) -> str:
+    snippet = re.sub(r"\?[^\s]+", "", block)
+    snippet = _normalize_whitespace(snippet)
+    if len(snippet) > 260:
+        snippet = snippet[:257].rstrip() + "..."
+    return snippet
 
 
 def extract_deal_details(description: str, brand_stem: str) -> dict[str, Optional[str]]:
@@ -204,19 +233,53 @@ def extract_deal_details(description: str, brand_stem: str) -> dict[str, Optiona
             "offer_snippet": "",
         }
 
-    sponsor_url = _extract_sponsor_url(block, brand_stem)
-    promo_code = _extract_promo_code(block)
-    discount = _extract_discount_phrases(block)
-
-    # Create a readable snippet without huge UTM query strings
-    snippet = re.sub(r"\?[^\s]+", "", block)
-    snippet = _normalize_whitespace(snippet)
-    if len(snippet) > 220:
-        snippet = snippet[:217].rstrip() + "..."
-
     return {
-        "sponsor_url": sponsor_url,
-        "discount": discount,
-        "promo_code": promo_code,
-        "offer_snippet": snippet,
+        "sponsor_url": _extract_sponsor_url(block, brand_stem),
+        "discount": _extract_discount_phrases(block),
+        "promo_code": _extract_promo_code(block),
+        "offer_snippet": _clean_snippet(block),
     }
+
+
+def discover_sponsor_deals_in_description(
+    description: str,
+    known_domains: Optional[set[str]] = None,
+) -> list[dict[str, str]]:
+    """
+    Scan a full video description to discover ANY brand sponsor deals (both known
+    seed domains and newly discovered sponsor domains) based on sponsor/discount signals.
+    """
+    if not description:
+        return []
+
+    known = {d.rstrip("/").lower() for d in (known_domains or set())}
+    lines = description.splitlines()
+    discovered: list[dict[str, str]] = []
+    seen_domains: set[str] = set()
+
+    for idx, line in enumerate(lines):
+        for match in URL_RE.finditer(line):
+            url = match.group(0).rstrip(".,;:!?)\"'")
+            domain = normalize_domain(url)
+            if not domain or "." not in domain or domain in seen_domains:
+                continue
+            if any(domain == ns or domain.endswith("." + ns) for ns in NON_SPONSOR_DOMAINS):
+                continue
+
+            block = _collect_line_block(lines, idx)
+            discount = _extract_discount_phrases(block)
+            promo_code = _extract_promo_code(block)
+            has_sponsor_signal = bool(SPONSOR_SIGNAL_RE.search(block))
+
+            # Accept if it is a known sponsor domain OR has explicit sponsor/discount/code signals
+            if domain in known or discount or promo_code or has_sponsor_signal:
+                seen_domains.add(domain)
+                discovered.append({
+                    "brand_domain": domain,
+                    "sponsor_url": url,
+                    "discount": discount,
+                    "promo_code": promo_code,
+                    "offer_snippet": _clean_snippet(block),
+                })
+
+    return discovered

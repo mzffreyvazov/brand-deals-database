@@ -1,16 +1,35 @@
 import argparse
-import os
 import json
-import sqlite3
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from deal_parser import extract_deal_details, extract_video_id
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
-# Set your API key in environment variables or paste it here for quick testing
-API_KEY = os.getenv("YOUTUBE_API_KEY", "AIzaSyDzSSncZDTpJHjm0f8ALBI3Y6dyO85LgQY")
+from db import (
+    DEFAULT_CHANNELS_FILE,
+    DEFAULT_DB_PATH,
+    get_connection,
+    init_db,
+    prune_old_deals,
+    sync_from_json,
+    upsert_channel,
+    upsert_deal,
+)
+from deal_parser import (
+    discover_sponsor_deals_in_description,
+    extract_deal_details,
+    extract_video_id,
+)
+
+# Set YOUTUBE_API_KEY in your environment or .env file
+API_KEY = os.getenv("YOUTUBE_API_KEY", "")
 
 # Seed list of brands that heavily use YouTube creator referral links
 SPONSOR_DOMAINS = [
@@ -36,12 +55,15 @@ SPONSOR_DOMAINS = [
     "rayconglobal.com/",
 ]
 
+KNOWN_DOMAIN_SET = {d.rstrip("/").lower() for d in SPONSOR_DOMAINS}
 TARGET_CHANNEL_COUNT = 500
 MIN_SUBSCRIBERS = 15_000  # Filter out tiny channels unlikely to have active 40%+ codes
 LOOKBACK_DAYS = 90        # Only videos uploaded in the last 90 days
 
 
 def get_youtube_client(api_key: str):
+    if not api_key:
+        raise ValueError("Set YOUTUBE_API_KEY in environment variables or a .env file first.")
     return build("youtube", "v3", developerKey=api_key)
 
 
@@ -58,7 +80,7 @@ def search_sponsored_videos(youtube, query: str, published_after: str, max_pages
         try:
             response = youtube.search().list(
                 part="snippet",
-                q=f'"{query}"',  # Exact phrase match for the domain stem
+                q=f'"{query}"',
                 type="video",
                 order="date",
                 publishedAfter=published_after,
@@ -113,7 +135,6 @@ def enrich_channels(youtube, channel_ids: list[str]) -> list[dict]:
             snippet = item.get("snippet", {})
             content = item.get("contentDetails", {})
 
-            # Skip channels with hidden subscriber counts or below threshold
             if stats.get("hiddenSubscriberCount", False):
                 continue
 
@@ -193,72 +214,122 @@ def enrich_sponsorship_offers(youtube, channels: list[dict], force: bool = False
     return updated
 
 
-def sync_deals_db(channels: list[dict], db_path: str = "deals.db") -> None:
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS deals (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            brand_domain TEXT NOT NULL,
-            sponsor_url TEXT NOT NULL,
-            promo_code TEXT,
-            offer_snippet TEXT,
-            discount TEXT,
-            channel_title TEXT NOT NULL,
-            channel_id TEXT NOT NULL,
-            subscribers INTEGER,
-            video_id TEXT NOT NULL,
-            video_title TEXT NOT NULL,
-            published_at TEXT NOT NULL,
-            UNIQUE(video_id, sponsor_url)
-        )
-        """
-    )
-    existing_cols = {
-        row[1] for row in conn.execute("PRAGMA table_info(deals)").fetchall()
-    }
-    if "discount" not in existing_cols:
-        conn.execute("ALTER TABLE deals ADD COLUMN discount TEXT")
+def poll_channel_uploads(youtube, max_channels: int = 150, videos_per_channel: int = 10) -> tuple[int, int]:
+    """
+    Daily update job: polls tracked creators' uploads_playlist_id (1 unit/channel),
+    fetches descriptions in batches of 50 (1 unit/50 videos), and discovers both
+    known and new sponsor brands from recent uploads.
+    """
+    init_db(DEFAULT_DB_PATH)
+    conn = get_connection(DEFAULT_DB_PATH)
+    cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    for ch in channels:
-        for item in ch.get("sample_sponsorships", []):
-            vid = extract_video_id(item.get("video_url", ""))
-            sponsor_url = item.get("sponsor_url") or item.get("video_url", "")
+    try:
+        channels = conn.execute(
+            """
+            SELECT channel_id, title, subscribers, uploads_playlist_id
+            FROM channels
+            WHERE COALESCE(uploads_playlist_id, '') != ''
+            ORDER BY last_polled_at ASC, subscribers DESC
+            LIMIT ?
+            """,
+            (max_channels,),
+        ).fetchall()
+
+        if not channels:
+            print("[!] No tracked channels with uploads_playlist_id in deals.db.")
+            return 0, 0
+
+        candidate_videos: list[dict] = []
+        for ch in channels:
+            try:
+                resp = youtube.playlistItems().list(
+                    part="snippet,contentDetails",
+                    playlistId=ch["uploads_playlist_id"],
+                    maxResults=videos_per_channel,
+                ).execute()
+            except HttpError as e:
+                print(f"[!] Playlist poll error for {ch['title']}: {e}")
+                continue
+
             conn.execute(
-                """
-                INSERT INTO deals (
-                    brand_domain, sponsor_url, promo_code, offer_snippet, discount,
-                    channel_title, channel_id, subscribers, video_id, video_title, published_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(video_id, sponsor_url) DO UPDATE SET
-                    promo_code = excluded.promo_code,
-                    offer_snippet = excluded.offer_snippet,
-                    discount = excluded.discount
-                """,
-                (
-                    item.get("brand_stem", "").rstrip("/"),
-                    sponsor_url,
-                    item.get("promo_code") or None,
-                    item.get("offer_snippet") or None,
-                    item.get("discount") or None,
-                    ch.get("title", "Unknown Creator"),
-                    ch.get("channel_id", ""),
-                    ch.get("subscribers", 0),
-                    vid,
-                    item.get("video_title", ""),
-                    item.get("published_at", ""),
-                ),
+                "UPDATE channels SET last_polled_at = ? WHERE channel_id = ?",
+                (now_iso, ch["channel_id"]),
             )
-    conn.commit()
-    conn.close()
+
+            for item in resp.get("items", []):
+                snippet = item.get("snippet", {})
+                vid = item.get("contentDetails", {}).get("videoId") or snippet.get("resourceId", {}).get("videoId")
+                pub = snippet.get("publishedAt", "")
+                if not vid or (pub and pub < cutoff_iso):
+                    continue
+                candidate_videos.append({
+                    "channel_id": ch["channel_id"],
+                    "channel_title": ch["title"],
+                    "subscribers": ch["subscribers"],
+                    "video_id": vid,
+                    "video_title": snippet.get("title", ""),
+                    "published_at": pub,
+                })
+
+        conn.commit()
+        if not candidate_videos:
+            return len(channels), 0
+
+        descriptions = fetch_video_descriptions(youtube, [v["video_id"] for v in candidate_videos])
+        upserted = 0
+        for v in candidate_videos:
+            desc = descriptions.get(v["video_id"], "")
+            if not desc:
+                continue
+            found_deals = discover_sponsor_deals_in_description(desc, KNOWN_DOMAIN_SET)
+            for deal in found_deals:
+                source = "seed" if deal["brand_domain"] in KNOWN_DOMAIN_SET else "uploads_crawl"
+                upsert_deal(
+                    conn,
+                    {
+                        **deal,
+                        "channel_title": v["channel_title"],
+                        "channel_id": v["channel_id"],
+                        "subscribers": v["subscribers"],
+                        "video_id": v["video_id"],
+                        "video_title": v["video_title"],
+                        "published_at": v["published_at"],
+                        "last_seen_at": now_iso,
+                        "source": source,
+                    },
+                )
+                upserted += 1
+
+        conn.commit()
+        return len(channels), upserted
+    finally:
+        conn.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Discover & enrich YouTube creator sponsor deals.")
+    parser = argparse.ArgumentParser(description="Discover & maintain YouTube creator sponsor deals.")
+    parser.add_argument(
+        "--sync-json",
+        action="store_true",
+        help="Sync discovered_sponsor_channels.json into deals.db locally (no API calls).",
+    )
     parser.add_argument(
         "--enrich",
         action="store_true",
-        help="Enrich existing discovered_sponsor_channels.json with video descriptions & discounts.",
+        help="Enrich existing discovered_sponsor_channels.json via videos.list and sync deals.db.",
+    )
+    parser.add_argument(
+        "--daily",
+        action="store_true",
+        help="Poll tracked creator upload playlists for new deals and prune expired ones.",
+    )
+    parser.add_argument(
+        "--max-channels",
+        type=int,
+        default=150,
+        help="Max channels to poll in --daily mode (default: 150).",
     )
     parser.add_argument(
         "--force",
@@ -267,20 +338,29 @@ def main():
     )
     args = parser.parse_args()
 
-    if API_KEY == "YOUR_YOUTUBE_API_KEY_HERE":
-        raise ValueError("Set your YOUTUBE_API_KEY first.")
+    if args.sync_json:
+        imported = sync_from_json(DEFAULT_CHANNELS_FILE, DEFAULT_DB_PATH)
+        pruned = prune_old_deals(LOOKBACK_DAYS, DEFAULT_DB_PATH)
+        print(f"Synced {imported} deals from '{DEFAULT_CHANNELS_FILE.name}' into '{DEFAULT_DB_PATH.name}' (pruned {pruned} expired).")
+        return
 
     youtube = get_youtube_client(API_KEY)
-    output_file = "discovered_sponsor_channels.json"
+
+    if args.daily:
+        polled, found = poll_channel_uploads(youtube, max_channels=args.max_channels)
+        pruned = prune_old_deals(LOOKBACK_DAYS, DEFAULT_DB_PATH)
+        print(f"Daily crawl done: polled {polled} channels, upserted {found} deals, pruned {pruned} expired deals.")
+        return
 
     if args.enrich:
-        with open(output_file, "r", encoding="utf-8") as f:
+        with open(DEFAULT_CHANNELS_FILE, "r", encoding="utf-8") as f:
             channels = json.load(f)
         updated = enrich_sponsorship_offers(youtube, channels, force=args.force)
-        with open(output_file, "w", encoding="utf-8") as f:
+        with open(DEFAULT_CHANNELS_FILE, "w", encoding="utf-8") as f:
             json.dump(channels, f, indent=2, ensure_ascii=False)
-        sync_deals_db(channels)
-        print(f"Enriched {updated} sponsorship entries in '{output_file}' and synced 'deals.db'.")
+        imported = sync_from_json(DEFAULT_CHANNELS_FILE, DEFAULT_DB_PATH)
+        pruned = prune_old_deals(LOOKBACK_DAYS, DEFAULT_DB_PATH)
+        print(f"Enriched {updated} entries, synced {imported} deals to '{DEFAULT_DB_PATH.name}', pruned {pruned} expired.")
         return
 
     published_after = (
@@ -297,7 +377,6 @@ def main():
 
         print(f"  Searched '{domain:<18}' -> Total unique raw channels: {len(raw_channels)}")
 
-        # Stop early once we have enough raw candidates to comfortably hit 500 after filtering
         if len(raw_channels) >= int(TARGET_CHANNEL_COUNT * 1.4):
             print("Collected sufficient raw candidates, moving to enrichment...")
             break
@@ -307,21 +386,20 @@ def main():
     print(f"\nEnriching {len(raw_channels)} unique channels via channels.list...")
     qualified_channels = enrich_channels(youtube, list(raw_channels.keys()))
 
-    # Attach sample matched sponsored videos to each qualified channel
     for ch in qualified_channels:
         ch["sample_sponsorships"] = raw_channels[ch["channel_id"]]
 
-    # Sort by subscriber count descending and keep top 500
     qualified_channels.sort(key=lambda x: x["subscribers"], reverse=True)
     final_channels = qualified_channels[:TARGET_CHANNEL_COUNT]
 
     enrich_sponsorship_offers(youtube, final_channels)
 
-    with open(output_file, "w", encoding="utf-8") as f:
+    with open(DEFAULT_CHANNELS_FILE, "w", encoding="utf-8") as f:
         json.dump(final_channels, f, indent=2, ensure_ascii=False)
-    sync_deals_db(final_channels)
 
-    print(f"\nDone! Saved {len(final_channels)} qualified channels to '{output_file}'.")
+    imported = sync_from_json(DEFAULT_CHANNELS_FILE, DEFAULT_DB_PATH)
+    pruned = prune_old_deals(LOOKBACK_DAYS, DEFAULT_DB_PATH)
+    print(f"\nDone! Saved {len(final_channels)} channels, synced {imported} deals to '{DEFAULT_DB_PATH.name}' (pruned {pruned} expired).")
 
 
 if __name__ == "__main__":
