@@ -1,9 +1,13 @@
+import argparse
 import os
 import json
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+
+from deal_parser import extract_deal_details, extract_video_id
 
 # Set your API key in environment variables or paste it here for quick testing
 API_KEY = os.getenv("YOUTUBE_API_KEY", "AIzaSyDzSSncZDTpJHjm0f8ALBI3Y6dyO85LgQY")
@@ -130,11 +134,155 @@ def enrich_channels(youtube, channel_ids: list[str]) -> list[dict]:
     return enriched
 
 
+def fetch_video_descriptions(youtube, video_ids: list[str]) -> dict[str, str]:
+    """
+    Batch-fetches full video descriptions for up to 50 videos per API call
+    (costs 1 quota unit per 50 videos).
+    """
+    descriptions: dict[str, str] = {}
+    unique_ids = list(dict.fromkeys(vid for vid in video_ids if vid))
+
+    for i in range(0, len(unique_ids), 50):
+        batch = unique_ids[i : i + 50]
+        try:
+            response = youtube.videos().list(
+                part="snippet",
+                id=",".join(batch),
+                maxResults=50,
+            ).execute()
+        except HttpError as e:
+            print(f"[!] Error fetching video descriptions batch {i}: {e}")
+            continue
+
+        for item in response.get("items", []):
+            descriptions[item["id"]] = item.get("snippet", {}).get("description", "")
+
+    return descriptions
+
+
+def enrich_sponsorship_offers(youtube, channels: list[dict], force: bool = False) -> int:
+    """
+    Fetches full descriptions for sponsorship videos and parses discount,
+    promo_code, sponsor_url, and offer_snippet onto each sample_sponsorship item.
+    """
+    pending_ids: list[str] = []
+    for ch in channels:
+        for item in ch.get("sample_sponsorships", []):
+            if force or not item.get("description_fetched"):
+                vid = extract_video_id(item.get("video_url", ""))
+                if vid:
+                    pending_ids.append(vid)
+
+    if not pending_ids:
+        return 0
+
+    print(f"Fetching full descriptions for {len(set(pending_ids))} videos...")
+    descriptions = fetch_video_descriptions(youtube, pending_ids)
+
+    updated = 0
+    for ch in channels:
+        for item in ch.get("sample_sponsorships", []):
+            vid = extract_video_id(item.get("video_url", ""))
+            if vid not in descriptions:
+                continue
+            details = extract_deal_details(descriptions[vid], item.get("brand_stem", ""))
+            item.update(details)
+            item["description_fetched"] = True
+            updated += 1
+
+    return updated
+
+
+def sync_deals_db(channels: list[dict], db_path: str = "deals.db") -> None:
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS deals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            brand_domain TEXT NOT NULL,
+            sponsor_url TEXT NOT NULL,
+            promo_code TEXT,
+            offer_snippet TEXT,
+            discount TEXT,
+            channel_title TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            subscribers INTEGER,
+            video_id TEXT NOT NULL,
+            video_title TEXT NOT NULL,
+            published_at TEXT NOT NULL,
+            UNIQUE(video_id, sponsor_url)
+        )
+        """
+    )
+    existing_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(deals)").fetchall()
+    }
+    if "discount" not in existing_cols:
+        conn.execute("ALTER TABLE deals ADD COLUMN discount TEXT")
+
+    for ch in channels:
+        for item in ch.get("sample_sponsorships", []):
+            vid = extract_video_id(item.get("video_url", ""))
+            sponsor_url = item.get("sponsor_url") or item.get("video_url", "")
+            conn.execute(
+                """
+                INSERT INTO deals (
+                    brand_domain, sponsor_url, promo_code, offer_snippet, discount,
+                    channel_title, channel_id, subscribers, video_id, video_title, published_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(video_id, sponsor_url) DO UPDATE SET
+                    promo_code = excluded.promo_code,
+                    offer_snippet = excluded.offer_snippet,
+                    discount = excluded.discount
+                """,
+                (
+                    item.get("brand_stem", "").rstrip("/"),
+                    sponsor_url,
+                    item.get("promo_code") or None,
+                    item.get("offer_snippet") or None,
+                    item.get("discount") or None,
+                    ch.get("title", "Unknown Creator"),
+                    ch.get("channel_id", ""),
+                    ch.get("subscribers", 0),
+                    vid,
+                    item.get("video_title", ""),
+                    item.get("published_at", ""),
+                ),
+            )
+    conn.commit()
+    conn.close()
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Discover & enrich YouTube creator sponsor deals.")
+    parser.add_argument(
+        "--enrich",
+        action="store_true",
+        help="Enrich existing discovered_sponsor_channels.json with video descriptions & discounts.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-fetch descriptions even if already marked description_fetched.",
+    )
+    args = parser.parse_args()
+
     if API_KEY == "YOUR_YOUTUBE_API_KEY_HERE":
         raise ValueError("Set your YOUTUBE_API_KEY first.")
 
     youtube = get_youtube_client(API_KEY)
+    output_file = "discovered_sponsor_channels.json"
+
+    if args.enrich:
+        with open(output_file, "r", encoding="utf-8") as f:
+            channels = json.load(f)
+        updated = enrich_sponsorship_offers(youtube, channels, force=args.force)
+        with open(output_file, "w", encoding="utf-8") as f:
+            json.dump(channels, f, indent=2, ensure_ascii=False)
+        sync_deals_db(channels)
+        print(f"Enriched {updated} sponsorship entries in '{output_file}' and synced 'deals.db'.")
+        return
+
     published_after = (
         datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -167,9 +315,11 @@ def main():
     qualified_channels.sort(key=lambda x: x["subscribers"], reverse=True)
     final_channels = qualified_channels[:TARGET_CHANNEL_COUNT]
 
-    output_file = "discovered_sponsor_channels.json"
+    enrich_sponsorship_offers(youtube, final_channels)
+
     with open(output_file, "w", encoding="utf-8") as f:
         json.dump(final_channels, f, indent=2, ensure_ascii=False)
+    sync_deals_db(final_channels)
 
     print(f"\nDone! Saved {len(final_channels)} qualified channels to '{output_file}'.")
 
