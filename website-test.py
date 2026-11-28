@@ -1,7 +1,9 @@
+from collections import defaultdict, deque
 import html
 import os
+import time
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
@@ -9,6 +11,10 @@ from db import ensure_db_seeded, get_top_brands, query_deals, save_feedback
 
 app = FastAPI()
 ensure_db_seeded()
+
+_FEEDBACK_WINDOW_SECONDS = 600
+_FEEDBACK_MAX_REQUESTS = 5
+_feedback_hits: dict[str, deque[float]] = defaultdict(deque)
 
 
 class FeedbackPayload(BaseModel):
@@ -25,6 +31,11 @@ def format_subscribers(n: int) -> str:
     return str(n)
 
 
+@app.get("/health")
+def health_check():
+    return {"ok": True}
+
+
 @app.get("/api/search")
 def search_deals(q: str = Query(default=""), discounted: bool = Query(default=False)):
     matches, total = query_deals(q, only_discounted=discounted, limit=60)
@@ -33,8 +44,27 @@ def search_deals(q: str = Query(default=""), discounted: bool = Query(default=Fa
     return {"deals": matches, "total": total}
 
 
+def _check_feedback_rate_limit(client_ip: str) -> None:
+    now = time.monotonic()
+    hits = _feedback_hits[client_ip]
+    while hits and now - hits[0] > _FEEDBACK_WINDOW_SECONDS:
+        hits.popleft()
+    if len(hits) >= _FEEDBACK_MAX_REQUESTS:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many submissions. Please try again in a few minutes.",
+        )
+    hits.append(now)
+
+
 @app.post("/api/feedback")
-def submit_feedback(payload: FeedbackPayload):
+def submit_feedback(payload: FeedbackPayload, request: Request):
+    forwarded = request.headers.get("x-forwarded-for", "")
+    client_ip = (forwarded.split(",")[0].strip() if forwarded else None) or (
+        request.client.host if request.client else "unknown"
+    )
+    _check_feedback_rate_limit(client_ip)
+
     target = payload.target.strip()
     if not target:
         raise HTTPException(status_code=400, detail="Please enter a brand, creator, or deal link.")

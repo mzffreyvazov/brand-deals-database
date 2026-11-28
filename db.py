@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -7,19 +8,21 @@ from typing import Optional
 from deal_parser import extract_deal_details, extract_video_id
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_DB_PATH = BASE_DIR / "deals.db"
+DEFAULT_DB_PATH = Path(os.getenv("DB_PATH", str(BASE_DIR / "deals.db")))
 DEFAULT_CHANNELS_FILE = BASE_DIR / "discovered_sponsor_channels.json"
 
 
 def get_connection(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 
 def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
     conn = get_connection(db_path)
     try:
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS channels (
