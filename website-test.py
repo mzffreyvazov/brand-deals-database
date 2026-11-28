@@ -207,9 +207,10 @@ def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
       padding: 2px 6px;
       cursor: pointer;
     }}
-    .quick-btn:hover {{
+    .quick-btn:hover, .quick-btn.active {{
       border-color: #111111;
-      background: #ffffff;
+      background: #111111;
+      color: #f6f6ef;
     }}
     .filter-toggle {{
       display: inline-flex;
@@ -487,9 +488,20 @@ def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
       return li;
     }}
 
+    function updateActiveQuickBtn() {{
+      const cur = input.value.trim().toLowerCase();
+      document.querySelectorAll(".quick-btn").forEach(function(b) {{
+        const target = (b.dataset.q || "").toLowerCase();
+        const isAll = target === "" && cur === "" && !discountedEl.checked;
+        const isMatch = target !== "" && cur === target;
+        b.classList.toggle("active", isAll || isMatch);
+      }});
+    }}
+
     async function runSearch() {{
       const q = input.value.trim();
       const discounted = discountedEl.checked;
+      updateActiveQuickBtn();
       if (activeController) activeController.abort();
       activeController = new AbortController();
 
@@ -540,10 +552,16 @@ def index(q: str = Query(default=""), discounted: bool = Query(default=False)):
 
     document.querySelectorAll(".quick-btn").forEach(function(b) {{
       b.addEventListener("click", function() {{
-        input.value = b.dataset.q;
+        const val = b.dataset.q || "";
+        input.value = val;
+        if (val === "") {{
+          discountedEl.checked = false;
+        }}
         runSearch();
       }});
     }});
+
+    updateActiveQuickBtn();
 
     resultsEl.addEventListener("click", function(e) {{
       const codeBtn = e.target.closest(".tag-code");

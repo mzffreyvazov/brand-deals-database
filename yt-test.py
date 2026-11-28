@@ -308,6 +308,111 @@ def poll_channel_uploads(youtube, max_channels: int = 150, videos_per_channel: i
         conn.close()
 
 
+def _normalize_brand_query(brand: str) -> str:
+    cleaned = brand.strip().lower()
+    if "." in cleaned and not cleaned.endswith("/"):
+        return cleaned + "/"
+    return cleaned
+
+
+def discover_brands_incremental(youtube, brand_inputs: list[str], max_pages: int = 2) -> tuple[int, int]:
+    """
+    Searches YouTube only for the given brand names/domains, enriches any
+    channels not yet in deals.db, extracts discounts via videos.list, and
+    upserts new deals into deals.db without wiping or re-crawling existing data.
+    """
+    init_db(DEFAULT_DB_PATH)
+    conn = get_connection(DEFAULT_DB_PATH)
+    published_after = (
+        datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    try:
+        existing_channels = {
+            r["channel_id"]: dict(r)
+            for r in conn.execute(
+                "SELECT channel_id, title, custom_url, country, subscribers, uploads_playlist_id FROM channels"
+            ).fetchall()
+        }
+
+        raw_channels: dict[str, list[dict]] = {}
+        queries = [_normalize_brand_query(b) for b in brand_inputs if b.strip()]
+        if not queries:
+            return 0, 0
+
+        for q_str in queries:
+            matches = search_sponsored_videos(youtube, q_str, published_after, max_pages=max_pages)
+            for cid, videos in matches.items():
+                raw_channels.setdefault(cid, []).extend(videos)
+            print(f"  Searched '{q_str:<22}' -> Matched channels so far: {len(raw_channels)}")
+            time.sleep(0.2)
+
+        missing_cids = [cid for cid in raw_channels if cid not in existing_channels]
+        if missing_cids:
+            print(f"Enriching {len(missing_cids)} new channels via channels.list...")
+            for ch in enrich_channels(youtube, missing_cids):
+                upsert_channel(conn, ch)
+                existing_channels[ch["channel_id"]] = ch
+
+        qualified_videos: list[tuple[dict, dict]] = []
+        for cid, videos in raw_channels.items():
+            ch = existing_channels.get(cid)
+            if not ch:
+                continue
+            for v in videos:
+                qualified_videos.append((ch, v))
+
+        vid_ids = [extract_video_id(v["video_url"]) for _, v in qualified_videos]
+        descriptions = fetch_video_descriptions(youtube, vid_ids) if vid_ids else {}
+
+        upserted = 0
+        for ch, v in qualified_videos:
+            vid = extract_video_id(v["video_url"])
+            desc = descriptions.get(vid, "")
+            brand_stem = v["brand_stem"]
+            brand_domain = brand_stem.rstrip("/").lower()
+
+            details = extract_deal_details(desc, brand_stem)
+            # Filter out false-positive fuzzy matches when full description lacks the brand/offer
+            if desc and not details["offer_snippet"]:
+                continue
+
+            # If a plain brand name (without '.') was given and a sponsor URL was extracted,
+            # prefer the actual domain from the sponsor URL when available.
+            sponsor_url = details.get("sponsor_url") or ""
+            if "." not in brand_domain and sponsor_url:
+                from deal_parser import normalize_domain
+                parsed_dom = normalize_domain(sponsor_url)
+                if parsed_dom:
+                    brand_domain = parsed_dom
+
+            upsert_deal(
+                conn,
+                {
+                    "brand_domain": brand_domain,
+                    "sponsor_url": sponsor_url or v["video_url"],
+                    "promo_code": details.get("promo_code") or "",
+                    "offer_snippet": details.get("offer_snippet") or "",
+                    "discount": details.get("discount") or "",
+                    "channel_title": ch["title"],
+                    "channel_id": ch["channel_id"],
+                    "subscribers": ch.get("subscribers") or 0,
+                    "video_id": vid,
+                    "video_title": v["video_title"],
+                    "published_at": v["published_at"],
+                    "last_seen_at": now_iso,
+                    "source": "seed",
+                },
+            )
+            upserted += 1
+
+        conn.commit()
+        return len(queries), upserted
+    finally:
+        conn.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Discover & maintain YouTube creator sponsor deals.")
     parser.add_argument(
@@ -324,6 +429,17 @@ def main():
         "--daily",
         action="store_true",
         help="Poll tracked creator upload playlists for new deals and prune expired ones.",
+    )
+    parser.add_argument(
+        "--add-brands",
+        nargs="+",
+        metavar="BRAND",
+        help="Incrementally search & upsert new brand domains/names into deals.db (e.g. --add-brands chess.com ridge.com).",
+    )
+    parser.add_argument(
+        "--new-only",
+        action="store_true",
+        help="Only search domains from SPONSOR_DOMAINS that do not yet exist in deals.db.",
     )
     parser.add_argument(
         "--max-channels",
@@ -345,6 +461,31 @@ def main():
         return
 
     youtube = get_youtube_client(API_KEY)
+
+    if args.add_brands:
+        b_count, upserted = discover_brands_incremental(youtube, args.add_brands)
+        pruned = prune_old_deals(LOOKBACK_DAYS, DEFAULT_DB_PATH)
+        print(f"Incremental brand update done: searched {b_count} brand(s), upserted {upserted} deals, pruned {pruned} expired.")
+        return
+
+    if args.new_only:
+        init_db(DEFAULT_DB_PATH)
+        conn = get_connection(DEFAULT_DB_PATH)
+        try:
+            existing_brands = {
+                r["brand_domain"].lower()
+                for r in conn.execute("SELECT DISTINCT brand_domain FROM deals").fetchall()
+            }
+        finally:
+            conn.close()
+        missing = [d for d in SPONSOR_DOMAINS if d.rstrip("/").lower() not in existing_brands]
+        if not missing:
+            print("All SPONSOR_DOMAINS already have deals in deals.db. Nothing to fetch.")
+            return
+        b_count, upserted = discover_brands_incremental(youtube, missing)
+        pruned = prune_old_deals(LOOKBACK_DAYS, DEFAULT_DB_PATH)
+        print(f"New-only discovery done: searched {b_count} missing brand(s), upserted {upserted} deals, pruned {pruned} expired.")
+        return
 
     if args.daily:
         polled, found = poll_channel_uploads(youtube, max_channels=args.max_channels)
